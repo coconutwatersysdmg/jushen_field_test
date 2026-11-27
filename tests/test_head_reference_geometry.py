@@ -28,7 +28,7 @@ def paired(present, low_start=4600, gradient=0.):
     high = deck(0, 4000, 1600, gradient=gradient)
     low = deck(low_start if present else 4020, 12000, 1100,
                front_slope=.02, rear_slope=-.012, far_taper=0.)
-    low = np.repeat(low, 2, axis=0)  # A real low board exceeds the 30000-point rule.
+    low = np.repeat(low, 2, axis=0)  # Dense floor returns for stable boundary estimation.
     if present:
         u, v = np.meshgrid(np.linspace(4100, 4400, 35), np.linspace(800, 1700, 40))
         joint = np.column_stack([u.ravel(), v.ravel(), np.full(u.size, 1400.)])
@@ -40,7 +40,7 @@ def paired(present, low_start=4600, gradient=0.):
     else:
         v, z = np.meshgrid(np.linspace(60, 2440, 100), np.linspace(1160, 1540, 40))
         joint = np.column_stack([(4000 + .03*v).ravel(), v.ravel(), z.ravel()])
-    return np.vstack([high, low, joint]), np.r_[np.full(len(high), 2), np.full(len(low), 3), np.ones(len(joint))].astype(int)
+    return np.vstack([high, low, joint]), np.r_[np.full(len(high), 2), np.full(len(low), 3), np.full(len(joint), 4)].astype(int)
 
 
 class HeadReferenceGeometryTests(unittest.TestCase):
@@ -103,7 +103,7 @@ class HeadReferenceGeometryTests(unittest.TestCase):
         original = self.run_cloud(xyz, labels)
         u, v = np.meshgrid(np.linspace(4050, 4450, 60), np.r_[np.linspace(-6000, -100, 50), np.linspace(3000, 7000, 50)])
         protruding = np.column_stack([u.ravel(), v.ravel(), np.full(u.size, 1400)])
-        added = self.run_cloud(np.vstack([xyz, protruding]), np.r_[labels, np.ones(len(protruding), int)])
+        added = self.run_cloud(np.vstack([xyz, protruding]), np.r_[labels, np.full(len(protruding), 4, int)])
         for key in ('label_2', 'label_3'):
             np.testing.assert_allclose(np.array(original[key]['radar_corners_xyz_mm'])[:, :2],
                                        np.array(added[key]['radar_corners_xyz_mm'])[:, :2], atol=1e-8, rtol=0)

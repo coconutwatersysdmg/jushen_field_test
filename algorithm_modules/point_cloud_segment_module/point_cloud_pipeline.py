@@ -8,7 +8,7 @@ Current production flow:
     -> per-deck H assigned to four corner Z -> WORLD geometry -> loading plan
     -> output/json/<name>.json
 
-Only per-file JSON results are written to disk.
+Per-file JSON and full-resolution XYZ+label TXT are written for result viewing.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from utils.measurement_rounding import round_measurement
 
 from .full_coverage_sampling import iter_full_coverage_samples
 from .corner_height import estimate_corner_heights
+from .vehicle_attributes import classify_vehicle_attributes
 
 try:
     import open3d as o3d
@@ -81,7 +82,7 @@ class PipelineConfig:
     # 3. PointNet++
     # 每次固定点数、整车上下文、多次覆盖全部原始点；不做KNN标签恢复。
     # ------------------------------------------------------------------------
-    pointnet_num_point: int = 49152
+    pointnet_num_point: int = 16384
     pointnet_num_votes: int = 1
     pointnet_context_fraction: float = 0.5
     target_labels: tuple[int, int] = (2, 3)
@@ -151,14 +152,14 @@ class PipelineConfig:
     pallet_length_mm: float = 1200.0
     pad_trigger_ratio: float = 0.50
 
-    # Structural evidence remains an explicit trial option until same-height
-    # support-object misses are resolved; the established mode stays available.
-    support_decision_mode: str = 'normal_concentration'
+    # User's label-4 geometric detector is authoritative in production.
+    # Historical evidence modes remain explicit comparison options.
+    support_decision_mode: str = 'label4_detector'
 
     def __post_init__(self):
         if not np.isfinite(float(self.truck_rotation_z_deg)):
             raise ValueError('truck_rotation_z_deg must be finite')
-        if self.support_decision_mode not in ('normal_concentration','geometry_evidence','structural_evidence'):
+        if self.support_decision_mode not in ('label4_detector','normal_concentration','geometry_evidence','structural_evidence'):
             raise ValueError('Unsupported support_decision_mode')
         if self.geometry_scheme != 2:
             raise ValueError('geometry_scheme only supports 2; scheme 1 has been removed')
@@ -166,12 +167,10 @@ class PipelineConfig:
 
 DEFAULT_CONFIG = PipelineConfig()
 
-# Temporary field correction, applied to the complete post-inference point set.
-LOW_DECK_LABEL_MERGE_THRESHOLD = 30000
-
 # Torch exposes process-global random generators. Serialize this module's
 # seed/use regions so separate pipeline instances cannot interleave them.
 _INFERENCE_RANDOM_LOCK = threading.RLock()
+_PLANE_ACCELERATION = threading.local()
 
 
 def calculate_roi_bounds(
@@ -224,7 +223,7 @@ def _least_squares_plane(points):
 
 
 def _segment_plane_reproducibly(pcd, *, distance_threshold, ransac_n,
-                                num_iterations, seed):
+                                num_iterations, seed, use_cuda=None):
     """Fixed RANSAC candidates, sequential scoring and deterministic tie handling.
 
     Open3D's parallel best-model updates can race even with a fixed seed and
@@ -237,12 +236,27 @@ def _segment_plane_reproducibly(pcd, *, distance_threshold, ransac_n,
     order = np.lexsort((xyz[:, 2], xyz[:, 1], xyz[:, 0]))
     canonical = xyz[order]
     rng = np.random.default_rng(seed)
-    best_support = None
-    best_score = (0, -np.inf)
+    candidates = []
     for _ in range(num_iterations):
         sample = canonical[rng.choice(len(canonical), ransac_n, replace=False)]
         candidate = _least_squares_plane(sample)
-        if candidate is None:
+        if candidate is not None:
+            candidates.append(candidate)
+    _PLANE_ACCELERATION.device = 'cpu'
+    counts = None
+    if candidates and use_cuda is not False and len(canonical) >= (1 if use_cuda is True else 50000) and torch.cuda.is_available():
+        from .gpu_plane_scoring import plane_support_counts_cuda
+        try:
+            counts = plane_support_counts_cuda(canonical, candidates, distance_threshold)
+            _PLANE_ACCELERATION.device = 'cuda'
+        except torch.cuda.OutOfMemoryError:
+            # CPU scores the same candidates if GPU workspace is unavailable.
+            counts = None
+    max_count = int(np.max(counts)) if counts is not None else None
+    best_support = None
+    best_score = (0, -np.inf)
+    for index, candidate in enumerate(candidates):
+        if counts is not None and counts[index] < max(3, max_count):
             continue
         residual = np.abs(canonical[:, 0] * candidate[0]
                           + canonical[:, 1] * candidate[1]
@@ -842,31 +856,25 @@ def _withhold_corner_z(board, report):
     board.pop('loading_plan', None)
 
 
-def merge_sparse_low_deck_labels(labels):
-    """Merge fewer than 30000 label-3 points into label 2 without changing the source."""
-    corrected = np.asarray(labels).copy()
-    low_mask = corrected == 3
-    low_count = int(np.count_nonzero(low_mask))
-    high_count = int(np.count_nonzero(corrected == 2))
-    applied = 0 < low_count < LOW_DECK_LABEL_MERGE_THRESHOLD
-    if applied:
-        corrected[low_mask] = 2
-    return corrected, dict(rule='sparse_label_3_to_label_2',
-        threshold_points=LOW_DECK_LABEL_MERGE_THRESHOLD, applied=applied,
-        merged_points=low_count if applied else 0,
-        label_2_points_before=high_count, label_2_points_after=high_count+(low_count if applied else 0),
-        label_3_points_before=low_count, label_3_points_after=0 if applied else low_count)
-
-
 def process_segmented_points_timed(xyz, labels, config: PipelineConfig):
     if config.height_scheme not in ('A', 'B', 'C', 'D'):
         raise ValueError('height_scheme must be A, B, C, or D')
     if config.geometry_scheme != 2:
         raise ValueError('geometry_scheme only supports 2; scheme 1 has been removed')
-    labels, label_correction = merge_sparse_low_deck_labels(labels)
+    attribute_start = time.perf_counter()
+    classification = classify_vehicle_attributes(xyz, labels)
+    attribute_seconds = time.perf_counter() - attribute_start
     from .shared_deck_geometry import process_shared_decks_timed
-    result, rows, seconds = process_shared_decks_timed(xyz, labels, config)
-    result['label_correction'] = label_correction
+    result, rows, seconds = process_shared_decks_timed(
+        xyz, labels, config, transition_detection=(classification['temporary_support']
+            if config.support_decision_mode == 'label4_detector' else None))
+    result['vehicle_classification'] = classification
+    result['board_type'] = classification['board_type']
+    result['is_high_low_board'] = classification['is_high_low_board']
+    result['has_front_board'] = classification['has_front_board']
+    result['has_temporary_support'] = classification['has_temporary_support']
+    rows = [('vehicle', '板型/前挡板/临时支撑物', attribute_seconds)] + rows
+    seconds += attribute_seconds
     result, height_rows, height_seconds = apply_deck_reference_heights_timed(xyz, labels, result, config)
     return result, rows + height_rows, seconds + height_seconds
 
@@ -971,7 +979,9 @@ class PointCloudPipeline:
         checkpoint_path: str | None = None,
         device: str | None = None,
         segmenter_factory=None,
+        progress_callback=None,
     ) -> None:
+        self.progress_callback = progress_callback
         self.config = config or PipelineConfig()
         factory = segmenter_factory or PointNet2Segmenter
         if factory is None:
@@ -985,6 +995,11 @@ class PointCloudPipeline:
             num_votes=self.config.pointnet_num_votes,
             seed=self.config.seed,
         )
+
+    def _progress(self, percent, message):
+        callback = getattr(self, 'progress_callback', None)
+        if callable(callback):
+            callback(int(percent), str(message))
 
     def segment_xyz_full_coverage(self, xyz):
         """Fixed-size full-truck groups; every retained point is directly predicted."""
@@ -1010,7 +1025,7 @@ class PointCloudPipeline:
 
         inference_start = time.perf_counter()
         vote_count = max(int(self.segmenter.num_votes), 1)
-        probability_sum = np.zeros((dense_count, DEFAULT_NUM_PART), dtype=np.float64)
+        score_sum = np.zeros((dense_count, DEFAULT_NUM_PART), dtype=np.float64)
         coverage = np.zeros(dense_count, dtype=np.int64)
         group_count = 0
         group_points = int(self.config.pointnet_num_point)
@@ -1040,14 +1055,19 @@ class PointCloudPipeline:
                         seg_pred, _ = self.segmenter.model(points, cls_one_hot)
                         if tuple(seg_pred.shape) != (1, group_points, DEFAULT_NUM_PART):
                             raise ValueError(f'PointNet++ fixed group output mismatch: {tuple(seg_pred.shape)}')
-                        probabilities = torch.exp(seg_pred[0]).cpu().numpy()
-                        if not np.isfinite(probabilities).all():
-                            raise ValueError('PointNet++ produced nonfinite probabilities')
+                        # Match test_partseg.py: average log-softmax scores.
+                        scores = seg_pred[0].cpu().numpy()
+                        if not np.isfinite(scores).all():
+                            raise ValueError('PointNet++ produced nonfinite scores')
                         # add.at includes every occurrence of repeated source indices.
                         # These are each point's own network predictions, not KNN labels.
-                        np.add.at(probability_sum, indices, probabilities)
+                        np.add.at(score_sum, indices, scores)
                         np.add.at(coverage, indices, 1)
                     group_count += 1
+                    capacity = group_points if dense_count <= group_points else max(1, int(group_points*(1-self.config.pointnet_context_fraction)))
+                    expected_groups = (dense_count + capacity - 1)//capacity
+                    self._progress(30 + int(52*group_count/expected_groups),
+                        f'PointNet++ 全点覆盖：{group_count}/{expected_groups} 组')
         except torch.cuda.OutOfMemoryError as exc:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1058,7 +1078,7 @@ class PointCloudPipeline:
 
         if not np.all(coverage > 0):
             raise RuntimeError('Direct inference coverage incomplete; refusing missing-point labels')
-        averaged_scores = probability_sum / coverage[:, None]
+        averaged_scores = score_sum / coverage[:, None]
         inference_s = time.perf_counter() - inference_start
 
         restore_start = time.perf_counter()
@@ -1091,7 +1111,8 @@ class PointCloudPipeline:
             "coverage_max": int(coverage.max()),
             "all_points_directly_predicted": True,
             "normalization": "full_cloud_before_sampling",
-            "label_source": "mean_of_own_network_probabilities",
+            "label_source": "mean_of_own_network_log_scores",
+            "num_part": DEFAULT_NUM_PART,
             "context_fraction": self.config.pointnet_context_fraction,
             "prepare_s": round(float(prepare_s), 6),
             "inference_s": round(float(inference_s), 6),
@@ -1103,13 +1124,17 @@ class PointCloudPipeline:
         output_root = Path(output_root)
         file_start = time.perf_counter()
 
+        self._progress(5, '读取原始PCD…')
         point_cloud = read_point_cloud(input_path)
+        self._progress(10, 'ROI、去地面、整车提取与离群点过滤…')
         filtered, stage_counts, preprocess_timings = preprocess_point_cloud_timed(
             point_cloud,
             self.config,
         )
+        ground_scoring_device = getattr(_PLANE_ACCELERATION, 'device', 'cpu')
 
         dense_xyz = np.asarray(filtered.points, dtype=np.float32)
+        self._progress(30, f'开始五分类推理：{len(dense_xyz):,} 个整车点')
         dense_labels, dense_label_counts, pointnet_stats = self.segment_xyz_full_coverage(
             dense_xyz
         )
@@ -1130,12 +1155,29 @@ class PointCloudPipeline:
         }
         print(f"[TRUCK_ROTATE] axis=z angle={truck_rotation['angle_deg']:g}deg "
               f"center=(0,0,0) points={len(dense_xyz)}", flush=True)
+        self._progress(85, '计算板型、前挡板、临时支撑物和底板角点…')
         result, geometry_steps, geometry_s = process_segmented_points_timed(
             dense_xyz,
             dense_labels,
             self.config,
         )
         result['truck_rotation'] = truck_rotation
+
+        from services.vehicle_attribute_display import vehicle_attribute_summary
+        print('[车辆属性] ' + vehicle_attribute_summary(result), flush=True)
+
+        self._progress(95, '保存完整分割点云与角点结果…')
+        export_start = time.perf_counter()
+        segmented_path = output_root / 'visualization' / f'{input_path.stem}_segmented.txt'
+        segmented_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savetxt(segmented_path, np.column_stack((dense_xyz, dense_labels)),
+                   fmt=['%.9f', '%.9f', '%.9f', '%d'])
+        export_s = time.perf_counter() - export_start
+        result['segmented_cloud_path'] = str(segmented_path.resolve())
+        result['segmented_cloud'] = dict(point_count=len(dense_xyz), columns=['x','y','z','label'],
+            coordinate_frame='radar', coordinate_unit='mm', full_model_input_coverage=True,
+            truck_rotation_z_deg=float(self.config.truck_rotation_z_deg))
+        result['dense_label_counts'] = dense_label_counts
 
         json_path = output_root / "json" / f"{input_path.stem}.json"
         write_json(json_path, result)
@@ -1144,6 +1186,7 @@ class PointCloudPipeline:
         geometry_error = '; '.join(str(item.get('reason', '')) for item in result.get('geometry_failures', []))
         completion_label = '几何未通过' if geometry_failed else '完成'
         total_s = time.perf_counter() - file_start
+        self._progress(100, '雷达处理完成' if not geometry_failed else '处理完成，部分角点需要检查')
         print(
             f"[{completion_label}] {input_path.name}: 总 {total_s:.3f} s | "
             f"PointNet++ {pointnet_stats['inference_s']:.3f} s | "
@@ -1155,6 +1198,9 @@ class PointCloudPipeline:
             "status": "failed" if geometry_failed else "success",
             **({'error': geometry_error} if geometry_failed else {}),
             "json": str(json_path),
+            "segmented_cloud_path": str(segmented_path.resolve()),
+            "visualization_export_s": round(float(export_s), 6),
+            "acceleration": {"pointnet": pointnet_stats.get('device', 'unknown'), "ground_plane_scoring": ground_scoring_device},
             "stage_counts": stage_counts,
             "dense_label_counts": dense_label_counts,
             "truck_rotation": truck_rotation,

@@ -25,6 +25,9 @@ from ui.debug_dialog import DebugInputDialog
 from ui.corner_review_dialog import run_corner_review
 from ui.plc_motion_dialog import PlcMotionDialog, open_plc_manual_console
 from ui.board_data_panel import BoardDataPanel, update_radar_world_corner_table
+from ui.radar_workspace import RadarWorkspace
+from ui.radar_result_panel import RadarResultPanel
+from services.vehicle_attribute_display import vehicle_attribute_rows, vehicle_attribute_summary
 from ui.plc_coordinate_dialog import PlcCoordinateDialog
 from ui.theme import is_light_theme, twin_clear_color
 from config.feature_switches import (
@@ -100,6 +103,11 @@ class MainWindow(QMainWindow):
         self.plc_coordinates_dialog.activateWindow()
 
     def closeEvent(self, event):
+        if hasattr(self, 'radar_workspace') and self.radar_workspace.has_running_threads():
+            self.radar_result_panel.set_status('正在结束本次雷达任务，完成后关闭窗口…')
+            QTimer.singleShot(300, self.close)
+            event.ignore()
+            return
         dialog=self.plc_coordinates_dialog
         if dialog is not None and dialog.is_running():
             # Pending network I/O finishes in its thread before Qt objects are destroyed.
@@ -109,6 +117,8 @@ class MainWindow(QMainWindow):
             dialog.stop_reading()
             event.ignore()
             return
+        if hasattr(self, 'radar_workspace'):
+            self.radar_workspace.view.shutdown()
         super().closeEvent(event)
 
     def _resume_close_after_plc(self):
@@ -230,7 +240,7 @@ class MainWindow(QMainWindow):
         center=QWidget(); cl=QVBoxLayout(center); cl.setContentsMargins(0,0,0,0); cl.setSpacing(6); main.addWidget(center)
         right=QWidget(); rl=QVBoxLayout(right); rl.setContentsMargins(0,0,0,0); rl.setSpacing(6); main.addWidget(right)
         main.setStretchFactor(0,3); main.setStretchFactor(1,5); main.setStretchFactor(2,2)
-        main.setSizes([360,900,260])
+        main.setSizes([300,1000,420])
         left.setMinimumWidth(300)
         right.setMaximumWidth(420)
         right.setMinimumWidth(220)
@@ -279,29 +289,12 @@ class MainWindow(QMainWindow):
 
         self.center_overlay=QStackedWidget(self.center_stage)
         self.center_overlay.setObjectName("centralRoot")
-        radar_page=QWidget(); radar_l=QVBoxLayout(radar_page); radar_l.setContentsMargins(8,8,8,8); radar_l.setSpacing(6)
-        radar_page.setObjectName("centralRoot")
-        radar_bar=QHBoxLayout()
-        self.radar_preview_info=QLabel("离线雷达 PCD")
-        self.radar_preview_info.setObjectName("mutedLabel")
-        radar_refresh=QPushButton("刷新")
-        radar_refresh.setToolTip("重新读取 offline_paths / 调试输入中的雷达 PCD")
-        radar_refresh.clicked.connect(lambda: self._refresh_radar_preview(force=True))
-        radar_bar.addWidget(self.radar_preview_info,1); radar_bar.addWidget(radar_refresh,0)
-        radar_l.addLayout(radar_bar)
-        self.radar_empty=QLabel("未配置雷达 PCD\n请在 config/offline_paths.py 或「调试输入」填写 point_cloud_path")
-        self.radar_empty.setObjectName("emptyState")
-        self.radar_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.radar_empty.setWordWrap(True)
-        radar_l.addWidget(self.radar_empty,1)
-        self.radar_preview=QLabel("")
-        self.radar_preview.setObjectName("historyPreview")
-        self.radar_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.radar_preview.setMinimumHeight(200)
-        self.radar_preview.setVisible(False)
-        radar_l.addWidget(self.radar_preview,1)
-        self._radar_preview_sig=""
-        self.center_overlay.addWidget(radar_page)
+        self.radar_workspace=RadarWorkspace(self.center_stage)
+        self.radar_workspace.can_run=lambda: not self._step_busy
+        self.radar_workspace.result_ready.connect(self._on_radar_result)
+        self.radar_workspace.status_changed.connect(lambda message: self.radar_result_panel.set_status(message))
+        self.radar_workspace.processing_changed.connect(self._on_radar_processing_changed)
+        self.center_overlay.addWidget(self.radar_workspace)
 
         hist_page=QWidget(); hist_l=QVBoxLayout(hist_page); hist_l.setContentsMargins(8,8,8,8); hist_l.setSpacing(6)
         hist_page.setObjectName("centralRoot")
@@ -497,6 +490,10 @@ class MainWindow(QMainWindow):
         field_rl.addWidget(cam_card,3)
 
         radar_card,radar_l,_=self._collapsible_card("雷达角点 WORLD",expanded=True)
+        self.field_vehicle_attributes=QLabel('板型：待识别  ｜  前挡板：待识别  ｜  临时支撑物：待识别')
+        self.field_vehicle_attributes.setWordWrap(True)
+        self.field_vehicle_attributes.setTextFormat(Qt.TextFormat.PlainText)
+        radar_l.addWidget(self.field_vehicle_attributes)
         self.field_radar_table=QTableWidget(0,5)
         self.field_radar_table.setHorizontalHeaderLabels(["角点","X(mm)","Y(mm)","Z(mm)","来源"])
         self.field_radar_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -505,6 +502,9 @@ class MainWindow(QMainWindow):
         field_rl.addWidget(radar_card,2)
         self.field_right_panel.setVisible(False)
         rl.addWidget(self.field_right_panel,1)
+        self.radar_result_panel=RadarResultPanel()
+        self.radar_result_panel.hide()
+        rl.addWidget(self.radar_result_panel,1)
 
         bottom=QSplitter(Qt.Orientation.Horizontal); bottom.setChildrenCollapsible(False); self.body_splitter.addWidget(bottom)
         f,l,_=self._collapsible_card("运行日志 / 报警",expanded=False); self.logs=QTextEdit(); self.logs.setReadOnly(True); self.logs.setMinimumHeight(90); l.addWidget(self.logs); bottom.addWidget(f)
@@ -534,6 +534,7 @@ class MainWindow(QMainWindow):
 
     def _on_center_tab_changed(self, index: int):
         self._center_tab_index = int(index)
+        self._update_radar_side_visibility()
         self._layout_center_stage()
         if index <= 0:
             # 遮罩隐藏：孪生常驻，鼠标事件回到 QQuickWidget
@@ -732,67 +733,8 @@ class MainWindow(QMainWindow):
         return ""
 
     def _refresh_radar_preview(self, force: bool = False) -> None:
-        if not hasattr(self, "radar_preview"):
-            return
-        path = self._resolved_radar_pcd_path()
-        sig = path
-        if not force and sig == getattr(self, "_radar_preview_sig", None):
-            return
-        self._radar_preview_sig = sig
+        self.radar_workspace.set_input_path(self._resolved_radar_pcd_path(), force=force)
 
-        if not path:
-            self.radar_empty.setVisible(True)
-            self.radar_preview.setVisible(False)
-            self.radar_preview.setPixmap(QPixmap())
-            self.radar_preview_info.setText("离线雷达 PCD · 未配置")
-            self.radar_empty.setText("请点击「选择 PCD」选择本次测试文件\nPCD 文件放在项目根目录的 PCD 文件夹；原始同步文件放在存itl")
-            return
-
-        try:
-            from utils.pcd_preview import render_birdseye
-
-            side = max(480, min(900, self.radar_preview.width() or 720))
-            bgr, meta = render_birdseye(path, size=side)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[MainWindow] 雷达预览失败：{path} → {exc}", flush=True)
-            bgr, meta = None, {"path": path, "point_count": 0, "error": str(exc)}
-
-        if bgr is None:
-            self.radar_empty.setVisible(True)
-            self.radar_preview.setVisible(False)
-            self.radar_preview.setPixmap(QPixmap())
-            err = str(meta.get("error") or "读取失败")
-            self.radar_preview_info.setText(f"离线雷达 PCD · 读取失败")
-            self.radar_empty.setText(f"无法显示点云\n{path}\n{err}")
-            if not getattr(self, "_radar_fail_popup_sig", None) == path:
-                self._radar_fail_popup_sig = path
-                QMessageBox.warning(
-                    self,
-                    "雷达 PCD 读取失败",
-                    f"已配置路径但无法预览/读取，程序不会退出。\n\n路径：\n{path}\n\n原因：\n{err}",
-                )
-            return
-
-        pix = self._pixmap_from_bgr(bgr)
-        if pix.isNull():
-            self.radar_empty.setVisible(True)
-            self.radar_preview.setVisible(False)
-            self.radar_preview_info.setText("离线雷达 PCD · 渲染失败")
-            self.radar_empty.setText(f"点云已读取但无法显示\n{path}")
-            return
-
-        self.radar_empty.setVisible(False)
-        self.radar_preview.setVisible(True)
-        scaled = pix.scaled(
-            max(320, self.radar_preview.width() - 8),
-            max(240, self.radar_preview.height() - 8),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.radar_preview.setPixmap(scaled)
-        self.radar_preview.setToolTip(path)
-        count = int(meta.get("point_count") or 0)
-        self.radar_preview_info.setText(f"离线雷达 PCD · {Path(path).name} · {count:,} 点")
 
     def _offline_camera_entries(self) -> list[dict]:
         """Images from offline_paths / debug_inputs (no device capture required)."""
@@ -1395,6 +1337,8 @@ class MainWindow(QMainWindow):
         self._refresh()
 
     def _next(self):
+        if getattr(self, '_radar_busy', False):
+            return
         if self._plc_blocks_flow():
             QMessageBox.information(self, "请先处理 PLC 坐标", "请先在 PLC 弹窗中确认下发，或跳过并关闭，再执行下一步。")
             self._show_plc_dialog()
@@ -1428,6 +1372,8 @@ class MainWindow(QMainWindow):
             self._sync_auto_push_policy()
 
     def _auto(self):
+        if getattr(self, '_radar_busy', False):
+            return
         if self.timer.isActive():
             self.timer.stop()
             self.auto_btn.setText("自动运行")
@@ -1473,6 +1419,9 @@ class MainWindow(QMainWindow):
             self._end_step_run()
 
     def _choose_radar_pcd(self):
+        if getattr(self, '_radar_busy', False):
+            self.radar_result_panel.set_status('当前PCD正在处理，请等待完成后再换文件')
+            return
         from config.radar_input import PCD_DIRECTORY, save_selected_radar_pcd
         path, _ = QFileDialog.getOpenFileName(self, "选择第2步雷达 PCD", str(PCD_DIRECTORY), "PCD (*.pcd)")
         if not path:
@@ -1490,6 +1439,8 @@ class MainWindow(QMainWindow):
         self.radar_pcd_label.setText("第2步雷达 PCD：" + selected)
         self.radar_pcd_label.setToolTip(selected)
         self.controller.twin.add_message("RADAR_INPUT", "INFO", "第2步将处理所选 PCD", {"pcd_path": selected})
+        self.center_tab_bar.setCurrentIndex(1)
+        self._refresh_radar_preview(force=True)
         self._refresh()
 
     def _debug(self):
@@ -1539,6 +1490,8 @@ class MainWindow(QMainWindow):
         return bool(dlg is not None and dlg.is_blocking())
 
     def _reset(self):
+        if getattr(self, '_radar_busy', False):
+            return
         self.timer.stop()
         self.auto_btn.setText("自动运行")
         self.controller.reset(keep_plan=True)
@@ -1814,6 +1767,7 @@ class MainWindow(QMainWindow):
                 self.progress.setText("测试完成" if s["finished"] else ("PCD 已选择" if self.debug_inputs.get("radar_pcd_selected") else "等待选择 PCD"))
         rd=s.get("round_data") or {}; cargo=t.get("cargo") or {}; p=cargo.get("pose") or {}; truck=t.get("truck") or {}; target=truck.get("current_target") or {}; tp=target.get("final_world_pose") or {}; fb=t.get("feedback_compensation_mm") or {}
         self.board_data_panel.update_from_round_data(rd)
+        self._sync_radar_output(rd.get("radar_result") or {})
         if hasattr(self, "corner_workspace"):
             self.corner_workspace.update_from_snapshot(s)
         hole=((rd.get("pick_result") or {}).get("hole_result") or {})
@@ -1947,6 +1901,8 @@ class MainWindow(QMainWindow):
                 self.field_hole_table.setItem(r, c, QTableWidgetItem(str(val)))
 
         update_radar_world_corner_table(self.field_radar_table, rd, self.controller.calibration)
+        if hasattr(self, 'field_vehicle_attributes'):
+            self.field_vehicle_attributes.setText(vehicle_attribute_summary(rd.get('radar_result') or {}))
 
     def _refresh_sensor_panels(self, t: dict, rd: dict, truck: dict):
         """右侧「相机 / 雷达」页：设备参数 + 本轮角点结果。"""
@@ -1989,7 +1945,7 @@ class MainWindow(QMainWindow):
                 ("角色", cam.get("role") or "-"),
             ])
         if hasattr(self, "radar_param_table"):
-            self._fill_kv(self.radar_param_table, [
+            self._fill_kv(self.radar_param_table, vehicle_attribute_rows(radar_result) + [
                 ("状态", radar.get("status") or "-"),
                 ("任务", radar.get("task") or "-"),
                 ("探测", "已连接" if radar_check.get("success") else (radar_check.get("message") or "未检测")),
@@ -2034,3 +1990,45 @@ class MainWindow(QMainWindow):
                 text=str(round_measurement(val)) if isinstance(val,(int,float)) else str(val if val is not None else "-")
                 self.sensor_corner_table.setItem(r,c,QTableWidgetItem(text))
 
+
+    def _update_radar_side_visibility(self):
+        if not hasattr(self, 'radar_result_panel'):
+            return
+        active = getattr(self, '_center_tab_index', 0) == 1
+        self.radar_result_panel.setVisible(active)
+        if hasattr(self, 'field_right_panel'):
+            self.field_right_panel.setVisible(not active and not self._is_lab_ui())
+        if hasattr(self, 'detail_right_panel'):
+            self.detail_right_panel.setVisible(False)
+        if getattr(self, '_radar_right_active', None) != active:
+            self._radar_right_active = active
+            if active:
+                self._pre_radar_split_sizes = self.main_splitter.sizes()
+            self.main_splitter.widget(2).setMaximumWidth(520 if active else 420)
+            if active:
+                self.main_splitter.setSizes([300, max(620, self.width()-820), 480])
+            elif getattr(self, '_pre_radar_split_sizes', None):
+                self.main_splitter.setSizes(self._pre_radar_split_sizes)
+
+    def _sync_radar_output(self, result):
+        signature = (result.get('result_json_path'), result.get('message'), result.get('success'))
+        if signature != getattr(self, '_radar_output_signature', None):
+            self._radar_output_signature = signature
+            self.radar_result_panel.set_result(result)
+            self.radar_workspace.set_result(result)
+        self._update_radar_side_visibility()
+
+    def _on_radar_processing_changed(self, running):
+        self._radar_busy = running
+        if running:
+            self.timer.stop()
+            self.auto_btn.setText('自动运行')
+        self.next_btn.setEnabled(not running)
+        self.auto_btn.setEnabled(not running)
+
+    def _on_radar_result(self, result):
+        self.controller.round_data['radar_result'] = result
+        self.controller.twin.set_parallel('radar', 'SUCCESS' if result.get('success') else 'FAILED',
+                                          result.get('message', ''), result)
+        self.radar_result_panel.set_result(result)
+        self._refresh()

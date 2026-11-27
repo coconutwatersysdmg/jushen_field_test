@@ -24,9 +24,9 @@ class TransitionSupportTests(unittest.TestCase):
         self.assertTrue(hasattr(transition, 'detect_transition_support'), 'Missing measured support classifier')
         high, low = floor(-1800., 0., 1600.), floor(max(0., low_start), 1800., 1100.)
         parts = [high, low, candidates]
-        labels = [np.full(len(high), 2), np.full(len(low), 3), np.ones(len(candidates))]
+        labels = [np.full(len(high), 2), np.full(len(low), 3), np.full(len(candidates), 4)]
         if extra is not None:
-            parts.append(extra); labels.append(np.ones(len(extra)))
+            parts.append(extra); labels.append(np.full(len(extra), 4))
         xyz = np.vstack(parts); labels = np.concatenate(labels).astype(np.int32)
         before = xyz.copy()
         result = transition.detect_transition_support(
@@ -41,6 +41,20 @@ class TransitionSupportTests(unittest.TestCase):
         self.assertEqual(report['decision'], 'absent')
         self.assertTrue(report['vertical_riser_supported'])
         self.assertFalse(report['merge_recommended'])
+
+    def test_label1_cab_points_inside_joint_roi_are_not_support_candidates(self):
+        high, low = floor(-1800., 0., 1600.), floor(20., 1800., 1100.)
+        transition_points = grid_face(5.)
+        cab = grid_face(300., 1200., 1500.)
+        xyz = np.vstack([high, low, transition_points, cab])
+        labels = np.r_[np.full(len(high), 2), np.full(len(low), 3),
+                       np.full(len(transition_points), 4), np.ones(len(cab))].astype(int)
+        report = transition.detect_transition_support(
+            xyz, labels, 0., 20., [0., 0., 1., -1600.], [0., 0., 1., -1100.],
+            np.zeros(2), np.array([1., 0.]), np.array([0., 1.]), [-1250., 1250.],
+            p.PipelineConfig())
+        self.assertEqual(report['candidate_labels'], [4])
+        self.assertEqual(report['candidate_points'], self.detect(transition_points)['candidate_points'])
 
     def test_support_top_and_two_faces_means_present(self):
         candidates = np.vstack([grid_face(0.), floor(20.,300.,1450.), grid_face(300.,1150.,1450.)])
@@ -73,7 +87,7 @@ class TransitionSupportTests(unittest.TestCase):
             report=self.detect(top,low_start=430.)
         self.assertEqual(report['decision'],'present')
 
-    def test_missing_label1_defaults_to_present_without_inventing_extent(self):
+    def test_missing_label4_defaults_to_present_without_inventing_extent(self):
         report = self.detect(np.empty((0,3)), low_start=350.)
         self.assertEqual(report['decision'], 'present')
         self.assertEqual(report['geometry_decision'],'unknown')
@@ -115,7 +129,7 @@ class TransitionSupportTests(unittest.TestCase):
         low = np.repeat(low, 5, axis=0)  # Keep a valid low board above 30000 points.
         candidate = np.vstack([grid_face(0.), floor(20.,300.,1450.), grid_face(300.,1150.,1450.)])
         xyz = np.vstack([high,low,candidate])
-        labels = np.r_[np.full(len(high),2),np.full(len(low),3),np.ones(len(candidate))]
+        labels = np.r_[np.full(len(high),2),np.full(len(low),3),np.full(len(candidate), 4)]
         from dataclasses import replace
         cfg=replace(p.PipelineConfig(),truck_head_dir=(-1.,0.,0.),edge_plane_iterations=40)
         original=shared._build_board
@@ -139,7 +153,7 @@ class TransitionSupportTests(unittest.TestCase):
 
     def test_small_height_difference_does_not_override_concentrated_joint_normals(self):
         candidates=grid_face(5.,1161.,1199.)
-        report=transition.detect_transition_support(candidates,np.ones(len(candidates),int),0.,100.,
+        report=transition.detect_transition_support(candidates,np.full(len(candidates),4,int),0.,100.,
             [0.,0.,1.,-1100.],[0.,0.,1.,-1100.],np.zeros(2),np.array([1.,0.]),np.array([0.,1.]),
             [-1250.,1250.],p.PipelineConfig())
         self.assertEqual(report['high_low_height_difference_mm'],0.)
@@ -223,7 +237,7 @@ class StructuralEvidenceTests(unittest.TestCase):
         candidates=np.vstack([grid_face(0.),top])
         high,low=floor(-1800.,0.,1600.),floor(350.,1800.,1100.)
         xyz=np.vstack([high,low,candidates]);xyz[:,2]+=.4*xyz[:,1]
-        labels=np.r_[np.full(len(high),2),np.full(len(low),3),np.ones(len(candidates))]
+        labels=np.r_[np.full(len(high),2),np.full(len(low),3),np.full(len(candidates), 4)]
         report=transition.detect_transition_support(xyz,labels,0.,350.,[0.,-.4,1.,-1600.],
             [0.,-.4,1.,-1100.],np.zeros(2),np.array([1.,0.]),np.array([0.,1.]),
             [-1250.,1250.],p.PipelineConfig(),support.SupportParameters(decision_mode='structural_evidence'))
@@ -238,7 +252,7 @@ class StructuralEvidenceTests(unittest.TestCase):
         high=floor(-1800.,0.,1600.);low=np.repeat(floor(350.,5000.,1100.),5,axis=0)
         candidates=np.vstack([grid_face(0.),floor(50.,300.,1600.)[::13]])
         xyz=np.vstack([high,low,candidates])
-        labels=np.r_[np.full(len(high),2),np.full(len(low),3),np.ones(len(candidates))]
+        labels=np.r_[np.full(len(high),2),np.full(len(low),3),np.full(len(candidates), 4)]
         config=replace(p.PipelineConfig(),truck_head_dir=(-1.,0.,0.),edge_plane_iterations=40,
                        support_decision_mode='structural_evidence')
         result,_,_=p.process_segmented_points_timed(xyz,labels,config)
@@ -281,7 +295,7 @@ class StructuralEvidenceTests(unittest.TestCase):
         candidates=np.vstack([floor(-90.,0.,1600.),grid_face(5.)])
         high,low=floor(-1800.,0.,1600.),floor(20.,1800.,1100.)
         xyz=np.vstack([high,low,candidates]);xyz[:,2]+=.05*xyz[:,1]
-        labels=np.r_[np.full(len(high),2),np.full(len(low),3),np.ones(len(candidates))]
+        labels=np.r_[np.full(len(high),2),np.full(len(low),3),np.full(len(candidates), 4)]
         report=transition.detect_transition_support(xyz,labels,0.,20.,[0.,-.05,1.,-1600.],
             [0.,-.05,1.,-1100.],np.zeros(2),np.array([1.,0.]),np.array([0.,1.]),
             [-1250.,1250.],p.PipelineConfig(),support.SupportParameters(decision_mode='structural_evidence'))

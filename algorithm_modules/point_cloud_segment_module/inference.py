@@ -1,5 +1,6 @@
 import io
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -7,10 +8,11 @@ import numpy as np
 import torch
 
 from .models.pointnet2_part_seg_msg import get_model
+from .full_coverage_sampling import voxel_uniform_choice
 
 
 DEFAULT_NUM_POINT = 16384
-DEFAULT_NUM_PART = 4
+DEFAULT_NUM_PART = 5
 DEFAULT_NUM_CLASSES = 1
 
 
@@ -190,7 +192,7 @@ def load_point_cloud(path: str) -> np.ndarray:
 
 
 class PointNet2Segmenter:
-    """PointNet++ 4 类点云分割推理封装。"""
+    """PointNet++ MSG 五标签推理：XYZ、完整点云归一化、训练式体素采样。"""
 
     def __init__(
         self,
@@ -207,7 +209,9 @@ class PointNet2Segmenter:
         self.num_point = int(num_point)
         self.num_votes = int(num_votes)
         self.seed = int(seed)
-        self.rng = np.random.default_rng(self.seed)
+        if self.num_point < 1 or self.num_votes < 1:
+            raise ValueError("num_point 和 num_votes 必须为正整数")
+        self.rng = np.random.RandomState(self.seed)
 
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -219,28 +223,39 @@ class PointNet2Segmenter:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(self.seed)
 
+        # The user's trusted training checkpoint includes optimizer state and
+        # NumPy validation metrics, as well as model_state_dict. Load on CPU to
+        # avoid allocating the unused optimizer tensors on the GPU.
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        if not isinstance(checkpoint, Mapping):
+            raise ValueError("模型文件必须为训练 checkpoint 或 state_dict")
+        state_dict = checkpoint.get("model_state_dict", checkpoint)
+        if not isinstance(state_dict, Mapping):
+            raise ValueError("模型文件中的 model_state_dict 无效")
+        head = state_dict.get("conv2.weight")
+        if not isinstance(head, torch.Tensor) or tuple(head.shape) != (DEFAULT_NUM_PART, 128, 1):
+            shape = tuple(head.shape) if isinstance(head, torch.Tensor) else None
+            raise ValueError(f"需要标签0～4的五分类PointNet++ MSG权重，当前输出层为 {shape}")
         self.model = get_model(DEFAULT_NUM_PART, normal_channel=False).to(self.device)
-
-        try:
-            state_dict = torch.load(checkpoint_path, map_location=self.device, weights_only=True)
-        except TypeError:
-            state_dict = torch.load(checkpoint_path, map_location=self.device)
-
-        self.model.load_state_dict(state_dict)
+        self.model.load_state_dict(state_dict, strict=True)
         self.model.eval()
         self.checkpoint_path = checkpoint_path
+        self.checkpoint_metadata = {
+            key: checkpoint[key]
+            for key in ("epoch", "selection_metric", "deck_avg_iou")
+            if key in checkpoint
+        }
 
-    def _sample_indices(self, n: int) -> np.ndarray:
-        if n <= 0:
-            raise ValueError("输入点云为空")
-        replace = n < self.num_point
-        return self.rng.choice(n, self.num_point, replace=replace).astype(np.int64)
+    def _sample_indices(self, xyz: np.ndarray) -> np.ndarray:
+        return voxel_uniform_choice(xyz, self.num_point, self.rng)
 
     @staticmethod
     def _validate_xyz(raw_xyz: np.ndarray) -> np.ndarray:
         raw_xyz = np.asarray(raw_xyz, dtype=np.float32)
         if raw_xyz.ndim != 2 or raw_xyz.shape[1] != 3:
             raise ValueError(f"raw_xyz 必须是 [N,3]，当前形状: {raw_xyz.shape}")
+        if len(raw_xyz) == 0 or not np.isfinite(raw_xyz).all():
+            raise ValueError("输入点云必须非空，且XYZ不能包含NaN或无穷值")
         return raw_xyz
 
     def _predict_indices(
@@ -291,7 +306,7 @@ class PointNet2Segmenter:
         """Predict sampled points and retain their exact source row indices."""
 
         raw_xyz = self._validate_xyz(raw_xyz)
-        choice = self._sample_indices(raw_xyz.shape[0])
+        choice = self._sample_indices(raw_xyz)
         sampled_xyz, pred_label = self._predict_indices(raw_xyz, choice)
         return sampled_xyz, pred_label, choice
 
@@ -305,11 +320,11 @@ class PointNet2Segmenter:
             sampled_xyz: [num_point, 3]
             pred_label:   [num_point]
             choice:       [num_point] source-row indices in ``raw_xyz``
-            pred_scores:  [num_point, 4] averaged model scores before argmax
+            pred_scores:  [num_point, 5] averaged log-softmax scores before argmax
         """
 
         raw_xyz = self._validate_xyz(raw_xyz)
-        choice = self._sample_indices(raw_xyz.shape[0])
+        choice = self._sample_indices(raw_xyz)
         sampled_xyz, pred_label, pred_scores = (
             self._predict_indices_with_scores(raw_xyz, choice)
         )
@@ -322,7 +337,7 @@ class PointNet2Segmenter:
 
         返回:
             sampled_xyz: [num_point,3] 采样后的原始 XYZ
-            pred_label:  [num_point]    预测标签 0~3
+            pred_label:  [num_point]    预测标签 0~4
         """
 
         sampled_xyz, pred_label, _ = self.predict_xyz_with_indices(raw_xyz)

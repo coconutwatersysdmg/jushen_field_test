@@ -1,10 +1,12 @@
 # jushen_field_test standalone deps — install into local .venv via 安装环境.bat
 PySide6==6.8.3
+vtk>=9.3,<10
 pyqtdarktheme-fork==2.3.6
 qt-material==2.17
 Jinja2>=3.1
 darkdetect>=0.8
 numpy>=1.26
+scipy>=1.10
 opencv-python>=4.8
 torch>=2.1
 ultralytics>=8.0

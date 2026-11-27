@@ -21,6 +21,11 @@ import config.feature_switches as feature_switches
 
 SYSTEM_CONFIG: Dict[str, Any] = {
     "point_cloud": {
+        "device": "auto",  # 有可用CUDA显卡时默认使用显卡；否则使用CPU。
+        # 2026-11-25 五标签 PointNet++ MSG：仅XYZ，每组16384点，单次投票。
+        "pointnet_num_point": 16384,
+        "pointnet_num_votes": 1,
+        "support_decision_mode": "label4_detector",
         # PointNet 提取/分割卡车后，绕 Z 轴旋转 XY，再进行角点与高度几何计算。
         "truck_rotation_z_deg": -1.0,
         # 边界拟合仅保留方案二；不再支持方案一或自动回退。

@@ -22,7 +22,7 @@ def voxel_uniform_choice(xyz, npoints, rng):
     return choice.astype(np.int64)
 
 
-def iter_full_coverage_samples(xyz, num_points=49152, seed=42, context_fraction=.5):
+def iter_full_coverage_samples(xyz, num_points=16384, seed=42, context_fraction=.5):
     """Yield full-truck index groups, ensuring every input row is forwarded.
 
     The caller canonicalizes source rows first for permutation repeatability.
@@ -43,7 +43,7 @@ def iter_full_coverage_samples(xyz, num_points=49152, seed=42, context_fraction=
     for start in range(0,len(xyz),capacity):
         cover=mandatory[start:start+capacity]
         extra_count=num_points-len(cover)
-        # Keep the same voxel size as training's full 49152-point selection.
+        # Use the configured training point count (16384 by default) for voxel size.
         extra=voxel_uniform_choice(xyz,num_points,rng)[:extra_count] if extra_count else np.empty(0,np.int64)
         group=np.concatenate([cover,extra])
         rng.shuffle(group)

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from services.board_data_service import build_board_data, build_corner_comparison
 from services.sensor_calibration_service import SensorCalibrationService
 from utils.measurement_rounding import round_measurement
+from services.vehicle_attribute_display import vehicle_attribute_summary
 
 
 METRICS = (
@@ -109,6 +110,15 @@ class BoardDataPanel(QWidget):
         note = QLabel("点击带 ⓘ 的指标名称，可查看该项数据的计算公式")
         note.setObjectName("mutedLabel")
         layout.addWidget(note)
+
+        self.vehicle_attributes_label = QLabel()
+        self.vehicle_attributes_label.setObjectName('vehicleAttributes')
+        self.vehicle_attributes_label.setWordWrap(True)
+        self.vehicle_attributes_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.vehicle_attributes_label.setStyleSheet(
+            'font-size: 16px; font-weight: 700; color: #174f87; '
+            'background: #edf3f9; border: 1px solid #cbd5e1; border-radius: 4px; padding: 10px;')
+        layout.addWidget(self.vehicle_attributes_label)
 
         for board_title in ("第一块板", "第二块板"):
             card = QFrame()
@@ -213,6 +223,12 @@ class BoardDataPanel(QWidget):
         return f"{round_measurement(number)} mm"
 
     def update_from_round_data(self, round_data: Mapping[str, Any]) -> None:
+        radar_result = round_data.get('radar_result') or {}
+        self.vehicle_attributes_label.setText('雷达识别  ' + vehicle_attribute_summary(radar_result))
+        attributes = radar_result.get('vehicle_classification') or {}
+        self.vehicle_attributes_label.setToolTip('\n'.join(
+            str((attributes.get(key) or {}).get('reason') or '')
+            for key in ('front_board', 'temporary_support')))
         boards = build_board_data(round_data, self._lidar_world_matrix)
         for board_index, table in enumerate(self.board_tables):
             board = boards[board_index]

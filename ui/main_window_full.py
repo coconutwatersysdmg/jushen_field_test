@@ -22,6 +22,7 @@ from ui.debug_dialog import DebugInputDialog
 from ui.corner_review_dialog import run_corner_review
 from ui.plc_motion_dialog import PlcMotionDialog, open_plc_manual_console
 from ui.board_data_panel import BoardDataPanel, update_radar_world_corner_table
+from services.vehicle_attribute_display import vehicle_attribute_rows, vehicle_attribute_summary
 from ui.theme import is_light_theme, twin_clear_color
 from config.feature_switches import (
     get_run_profile,
@@ -415,6 +416,10 @@ class MainWindow(QMainWindow):
         field_rl.addWidget(cam_card,3)
 
         radar_card,radar_l,_=self._collapsible_card("雷达角点 WORLD",expanded=True)
+        self.field_vehicle_attributes=QLabel('板型：待识别  ｜  前挡板：待识别  ｜  临时支撑物：待识别')
+        self.field_vehicle_attributes.setWordWrap(True)
+        self.field_vehicle_attributes.setTextFormat(Qt.TextFormat.PlainText)
+        radar_l.addWidget(self.field_vehicle_attributes)
         self.field_radar_table=QTableWidget(0,5)
         self.field_radar_table.setHorizontalHeaderLabels(["角点","X(mm)","Y(mm)","Z(mm)","来源"])
         self.field_radar_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -1439,6 +1444,8 @@ class MainWindow(QMainWindow):
                 self.field_hole_table.setItem(r, c, QTableWidgetItem(str(val)))
 
         update_radar_world_corner_table(self.field_radar_table, rd, self.controller.calibration)
+        if hasattr(self, 'field_vehicle_attributes'):
+            self.field_vehicle_attributes.setText(vehicle_attribute_summary(rd.get('radar_result') or {}))
 
     def _refresh_sensor_panels(self, t: dict, rd: dict, truck: dict):
         """右侧「相机 / 雷达」页：设备参数 + 本轮角点结果。"""
@@ -1481,7 +1488,7 @@ class MainWindow(QMainWindow):
                 ("角色", cam.get("role") or "-"),
             ])
         if hasattr(self, "radar_param_table"):
-            self._fill_kv(self.radar_param_table, [
+            self._fill_kv(self.radar_param_table, vehicle_attribute_rows(radar_result) + [
                 ("状态", radar.get("status") or "-"),
                 ("任务", radar.get("task") or "-"),
                 ("探测", "已连接" if radar_check.get("success") else (radar_check.get("message") or "未检测")),

@@ -95,9 +95,9 @@ class GeometrySchemeTests(unittest.TestCase):
         self.assertEqual(result['label_2']['height_estimation']['status'],'geometry_incomplete')
         normalized=PointCloudProcessingService.normalize_result(result)
         self.assertFalse(normalized['success'])
-        self.assertEqual(normalized['board_mode'],'incomplete')
+        self.assertEqual(normalized['board_mode'],'high_low_board')
         self.assertEqual(normalized['board_count'],1)
-        self.assertIsNone(normalized['is_high_low_board'])
+        self.assertTrue(normalized['is_high_low_board'])
         self.assertEqual(normalized['geometry_failures'],result['geometry_failures'])
         displayed=build_board_data({'radar_result':normalized})[0]['radar']
         self.assertIsNone(displayed['height_mean_mm'])

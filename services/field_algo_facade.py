@@ -18,6 +18,7 @@ class FieldAlgoFacade:
         result = self.point_cloud.process_file(pcd_path, result_tag=result_tag)
         result["radar_raw_board_analysis_reference_only"] = {
             "board_mode": result.get("board_mode"),
+            "vehicle_classification": deepcopy(result.get("vehicle_classification")),
             "boards": deepcopy(result.get("boards")),
             "first_workface_loading_plan": deepcopy(result.get("first_workface_loading_plan")),
         }

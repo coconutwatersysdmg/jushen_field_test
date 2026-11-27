@@ -35,7 +35,8 @@ class FullCoverageTests(unittest.TestCase):
                 self.received.append(xyz.detach().clone())
                 values=xyz.transpose(1,2)
                 labels=(values[:,:,1]>0).long()+2
-                scores=torch.full((1,xyz.shape[2],4),-10.)
+                labels[(values[:,:,1]>0)&(values[:,:,2]>0)] = 4
+                scores=torch.full((1,xyz.shape[2],p.DEFAULT_NUM_PART),-10.)
                 scores.scatter_(2,labels.unsqueeze(2),0.)
                 return scores,None
         model=Probe()
@@ -46,6 +47,7 @@ class FullCoverageTests(unittest.TestCase):
         self.assertTrue(stats['all_points_directly_predicted'])
         self.assertGreaterEqual(stats['coverage_min'],1)
         expected=(xyz[:,1]>xyz[:,1].mean()).astype(int)+2
+        expected[(xyz[:,1]>xyz[:,1].mean())&(xyz[:,2]>xyz[:,2].mean())] = 4
         np.testing.assert_array_equal(labels,expected)
         # Every observed model coordinate is from the same full-cloud normalization.
         order=np.lexsort((xyz[:,2],xyz[:,1],xyz[:,0]));norm=p.pc_normalize(xyz[order].copy())

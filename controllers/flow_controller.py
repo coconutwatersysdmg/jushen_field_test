@@ -724,6 +724,7 @@ class FlowController:
         ids=[i for i in ids if i in world]
         if len(ids) not in {4,6,8}: raise RuntimeError(f"雷达找车必须输出4或8个角点（兼容历史6点），当前：{ids}")
         return {
+            **r,  # Retain sizes, attributes, timings, diagnostics and 3D point data paths.
             "success":True,"message":r.get("message","雷达找车完成"),"coordinate_frame":"world","coordinate_unit":"mm",
             "corner_ids":ids,"world_points":world,"coarse_only":True,"collapsed_from_8_points":False,
             "raw_radar_reference":{k:deepcopy(r.get(k)) for k in ("coordinate_frame","board_mode","boards","first_workface_loading_plan")},

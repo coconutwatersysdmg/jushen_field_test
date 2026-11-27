@@ -35,6 +35,18 @@ class BoardDataPanelTests(unittest.TestCase):
         self.panel.deleteLater()
         self.app.processEvents()
 
+    def test_vehicle_attributes_are_visible_beside_corner_results(self):
+        attrs = dict(board_type='high_low_board', front_board=dict(has_front_board=True, reason='前缘板面'),
+                     temporary_support=dict(has_temporary_support=False, reason='普通台阶'))
+        self.panel.update_from_round_data({'radar_result': {'vehicle_classification': attrs}})
+        self.assertIn('板型：高低板', self.panel.vehicle_attributes_label.text())
+        self.assertIn('前挡板：有', self.panel.vehicle_attributes_label.text())
+        self.assertIn('临时支撑物：无', self.panel.vehicle_attributes_label.text())
+        self.assertTrue(self.panel.vehicle_attributes_label.isVisible())
+        attrs['front_board']['has_front_board'] = None
+        self.panel.update_from_round_data({'radar_result': {'vehicle_classification': attrs}})
+        self.assertIn('前挡板：待确认', self.panel.vehicle_attributes_label.text())
+
     def test_panel_contains_only_two_board_tables_and_required_source_rows(self):
         self.assertEqual(len(self.panel.board_tables), 2)
         self.assertEqual([label.text() for label in self.panel.board_title_labels], ["第一块板", "第二块板"])

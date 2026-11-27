@@ -188,7 +188,7 @@ def _unsupported(reason, start):
     return result, [('shared', '车头/左侧参考不足：'+reason, elapsed)], elapsed
 
 
-def process_shared_decks_timed(xyz, labels, config):
+def process_shared_decks_timed(xyz, labels, config, *, transition_detection=None):
     start = time.perf_counter()
     xyz, labels = np.asarray(xyz, float), np.asarray(labels, np.int32)
     if xyz.shape != (len(labels), 3) or not np.isfinite(xyz).all():
@@ -201,7 +201,15 @@ def process_shared_decks_timed(xyz, labels, config):
     eigenvalues, vectors = np.linalg.eigh(centered.T @ centered)
     heading = np.asarray(config.truck_head_dir[:2], float)
     if np.linalg.norm(heading) < 1e-9: raise ValueError('Truck heading must have a horizontal direction')
-    index = 1 if len(low) and eigenvalues[1] > 2*eigenvalues[0] else int(np.argmax(np.abs(vectors.T @ heading)))
+    alignment = np.abs(vectors.T @ (heading/np.linalg.norm(heading)))
+    heading_index = int(np.argmax(alignment))
+    # A diagonal calibration is nearly equally aligned with both PCA axes.
+    # In that ambiguous case a clearly elongated deck supplies its long axis;
+    # tiny yaw changes must not rotate corner numbering by 90 degrees.
+    # An unambiguous calibrated heading remains authoritative for a cropped,
+    # short high deck whose measured width can exceed its visible length.
+    heading_ambiguous = alignment[heading_index] < np.cos(np.deg2rad(30.))
+    index = 1 if eigenvalues[1] > 2*eigenvalues[0] and (len(low) or heading_ambiguous) else heading_index
     rough = vectors[:, index]
     if rough @ heading > 0: rough = -rough
     try:
@@ -226,9 +234,17 @@ def process_shared_decks_timed(xyz, labels, config):
             low_hint = float(np.percentile(_uv(low_points, origin, u, v)[:, 0], .5))
             from .deck_transition import detect_transition_support, inspect_transition
             from .transition_support import SupportParameters
-            support_report = detect_transition_support(xyz, labels, high_end, low_hint, high_plane, low_plane, origin, u, v, sides, config,
-                parameters=SupportParameters(decision_mode=config.support_decision_mode))
-            present = support_report['decision'] == 'present'
+            if transition_detection is None:
+                support_report = detect_transition_support(xyz, labels, high_end, low_hint, high_plane, low_plane, origin, u, v, sides, config,
+                    parameters=SupportParameters(decision_mode=config.support_decision_mode))
+            else:
+                from .vehicle_attributes import support_geometry_report
+                support_report = support_geometry_report(transition_detection)
+            # For unconfirmed support, retain the established conservative
+            # low-floor boundary policy, while reporting the category as unknown.
+            present = support_report['decision'] != 'absent'
+            support_report['geometry_boundary_policy'] = ('original_high_rear' if not present else
+                'low_floor_front' if support_report['decision'] == 'present' else 'conservative_low_floor_front_requires_review')
             if present:
                 shared_u, joint_quality = _measure_end(low, low_points, low_plane, origin, u, v, sides,
                     config, 'u_min', np.array(quality['head_line_uv']), low_front=True, high_end=high_end)

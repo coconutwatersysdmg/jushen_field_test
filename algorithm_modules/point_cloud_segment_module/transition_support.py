@@ -390,14 +390,16 @@ def detect_transition_support(scene,labels,high_end,low_start,high_plane,low_pla
     height_difference=float(np.median(high_z-low_z)) if len(scene) else 0.
     region=(uv[:,0]>=lower)&(uv[:,0]<=upper)&(uv[:,1]>=sides[0])&(uv[:,1]<=sides[1])
     above=(scene[:,2]>low_z+2*tol)&(scene[:,2]<=high_z+max(100.,2*tol))
-    seeds=region&above&np.isin(labels,[1,4])
+    # In the five-label training set, only label 4 denotes the transition;
+    # label 1 is the front baffle/cab and must not become support evidence.
+    seeds=region&above&(labels==4)
     points=np.column_stack([uv[seeds],scene[seeds,2]])
     probe=_sample(points,params)
     report=dict(method='transition_normals_multiplane_v1',decision='unknown',reason='insufficient_joint_observations',
         diagnostic_only=True,merge_recommended=False,merge_applied=False,support_end_u_mm=None,
         high_end_u_mm=float(high_end),low_start_hint_u_mm=float(low_start),
         gap_hint_mm=float(low_start-high_end),candidate_points=len(points),sampled_points=len(probe),
-        candidate_labels=[1,4],roi_u_mm=[float(lower),float(upper)],roi_v_mm=list(map(float,sides)),
+        candidate_labels=[4],roi_u_mm=[float(lower),float(upper)],roi_v_mm=list(map(float,sides)),
         high_low_height_difference_mm=height_difference,parameters=asdict(params),
         frame=dict(origin_radar_xy_mm=origin.tolist(),length_direction_radar_xy=u.tolist(),
                    width_direction_radar_xy=v.tolist()),high_plane_radar=list(map(float,high_plane)),

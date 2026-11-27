@@ -47,6 +47,7 @@ class AlgorithmFacade:
             result = self.point_cloud.process_file(locate_result["pcd_path"], result_tag=cargo.get("instance_id", "cargo"))
             result["radar_raw_board_analysis_reference_only"] = {
                 "board_mode": result.get("board_mode"),
+                "vehicle_classification": deepcopy(result.get("vehicle_classification")),
                 "boards": deepcopy(result.get("boards")),
                 "first_workface_loading_plan": deepcopy(result.get("first_workface_loading_plan")),
             }

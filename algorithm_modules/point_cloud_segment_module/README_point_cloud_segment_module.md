@@ -1,10 +1,10 @@
 # point_cloud_segment_module
 
-当前版本：`geometry_revision=head_near_anchors_v3`（2026-10-19）。本次只修改底板边界、区域归属和角点高度；模型权重、全覆盖推理、预处理及世界标定保持原配置。
+当前分割版本（2026-11-26）：五标签 PointNet++ MSG，使用2026-11-25训练、第148轮保存的 best_model.pth；只输入XYZ、不使用法向量，每组16384点、默认单次投票。几何版本仍为 `geometry_revision=head_near_anchors_v3`。
 
 当前仅支持 `geometry_scheme=2`。已移除的方案一仍只保留历史文件，不恢复入口或自动回退。
 
-临时标签纠正：对整份分割结果统计标签3点数。若 `0 < N3 < 30000`，全部标签3点并入标签2，再进行板型、边界与高度计算；`N3 >= 30000` 时保留标签3，恰好30000点不合并。标签0/1与所有XYZ保持原样，原模型预测数组不修改。并入点同样参与标签2的H拟合。算法JSON和服务结果中的 `label_correction` 记录阈值、是否应用、并入数量及纠正前后点数。此规则针对整份推理后的保留点集，不按PointNet分组分别统计。
+标签定义：0=底盘等背景部件；1=前挡板/车头；2=单板或高板；3=低板；4=高低板连接结构。已删除少于30000个标签3点时自动并入标签2的临时规则，标签3数量少也保留。连接处支撑物分类仅从标签4取候选，标签1不参与。
 
 车头横线从**模型分割出的单板/高板底面点云**投影后拟合，不使用挡板标签1或支撑物点。左侧（P1/P3/P5/P7）为近雷达侧，独立拟合后作为长度方向基准。
 
@@ -14,10 +14,11 @@
 - 无支撑物：修正后的原高板尾线为共同分界。有支撑物：修正后的低板前线为共同分界，高板区域延伸到这里。P3/P5、P4/P6分别共用XY；高度各自独立。
 - 支撑物仅参与有无判断及区域归属，不加入底板点集、宽度拟合或高度拟合；超过左右底板边线的支撑物点不扩大底板。原XYZ及语义标签不改。
 
-支撑物判据采用连接处可靠法向自身的主方向：在该轴正/反方向20°内统计集中度C，严格大于80%才判无支撑物，等于或低于80%判有支撑物。不再要求主方向贴合车长轴，高低板高差不作为类型判定的门槛。主方向通过观测法向和散布矩阵轴搜索并迭代细化，属于确定性的方向众数估计。至少50个可靠法向、有效比例至少20%的要求保留；证据不足暂按有支撑物返回，并单独记录原因。取点仍使用合并前高低板参考和连接处内部的结构标签候选。单一水平方向也可能集中，这是当前仅按集中度判断的规则。`transition_support.merge_applied`记录区域归属是否已应用；`support_points_added_to_floor=false`。分类器建议的支撑物后沿不作为最终分界依据，分界由低板起点确定。
+正式默认支撑物判别为 `support_decision_mode='label4_detector'`，调用用户“高低板支撑物判别算法”的同一套标签4几何特征与阈值，综合连接面内点比例、可靠法向集中度和连续三维突出结构。前挡板则调用用户“前挡板判别算法”，从标签1中提取靠近标签2前缘的区域，区分低唇、连续板面与局部立柱，并排除远离底板的车头。两套算法已复制到本软件，不依赖桌面算法文件夹存在。
 
-人工标注后的支撑物试验可通过 `PipelineConfig(support_decision_mode='structural_evidence')` 启用。它检查连接立面横向去倾斜后的纵向残差P90（不超过40mm）、去除高板平面30mm薄带后的辅助法向集中度（40度范围至少90%、至少50个可靠法向），并要求竖直面覆盖底板宽度至少50%。另用完整连接点的法向与附近底板法向比较，记录顶面和竖直板方向的证据；这个方向统计保留与高板同高的点。高板边缘薄带本身不足以证明支撑物，需在尾部参考线后观测到连续且有足够面积的顶面。两个空间分离的平行立面也作为有支撑物证据。几何诊断、支撑物顶面和原点云始终保留。同高支撑物只观测到一个立面时仍可能缺少证据，正式默认继续使用 `normal_concentration`。本轮评估仅使用人工确认的两类高低板；单板不参与支撑物统计，单板处理规则不变。离线结构分类试验及用户确认的“同高支撑物已并入高板，按无支撑物流程处理”策略单独记录在 LIDAR_DATA 结果目录，尚未替换默认软件分类器。
+每次处理同时输出 `vehicle_classification`：板型由完整分割标签2/3是否出现确定，前挡板和支撑物各输出布尔值、分类、判定理由及复核状态。证据不足使用 `null/review`；单板没有连接处时支撑物为 `not_applicable`，不误显示为“没有”。三项结果写入角点JSON和服务返回，并在“车板与装载区域数据”、雷达角点及雷达参数处显示。
 
+连接分界使用同一标签4检测结果：无支撑物沿高板尾缘，有支撑物沿低板可用起点；待确认时保留原有保守低板起点策略，报告明确标注 `conservative_low_floor_front_requires_review`，不把它当成确定的“有支撑物”。原法向集中度、几何和结构证据模式只保留给显式配置的历史对照试验。板型分类与角点几何可靠性分别输出；即使角点不完整，仍保留按标签判断的板型和两项结构分类。
 底板高度默认A方案：选区沿长度分五条，各条稳健拟合局部平面，取条带中心Z后等权平均。B/C/D方案和参数保留。
 
 | 板型 | 本板长度选区 | 近侧起宽度选区 |
@@ -26,7 +27,7 @@
 | 高板 | **最终确定的高板区域**的前80% | 95% |
 | 低板 | 从最终共同分界起的前40% | 95% |
 
-先完成横线修正及最终区域确定，再生成局部裁剪框。`height_source_radar_corners_xyz_mm`保存最终区域的全精度裁剪基准四边形，`height_estimation.height_crop_basis=final_this_deck_geometry`。有支撑物时，原高板尾线未通过检查不会单独阻止H计算，只要低板起点已能确定最终高板结束线即可。尾部未选入裁剪框的区域不要求有完整扫描点。高度拟合仍只用裁剪框内本板同标签底面点（包括按临时规则并入的点），支撑物标签1不参与；所有五条支撑通过才输出A方案H。
+先完成横线修正及最终区域确定，再生成局部裁剪框。`height_source_radar_corners_xyz_mm`保存最终区域的全精度裁剪基准四边形，`height_estimation.height_crop_basis=final_this_deck_geometry`。有支撑物时，原高板尾线未通过检查不会单独阻止H计算，只要低板起点已能确定最终高板结束线即可。尾部未选入裁剪框的区域不要求有完整扫描点。高度拟合仍只用裁剪框内本板同标签底面点，连接结构标签4不参与；所有五条支撑通过才输出A方案H。
 
 最终四个角点Z均使用本板H，不再调用角点邻域局部Z估计；`corner_height_estimation.status=deck_reference_height`，`corner_height_mean_mm`也是实际角点均值H，`geometry_plane_height_mean_mm`仅为原参考平面诊断值。同板倾角为0，长宽由最终等高角点重算。
 
@@ -66,7 +67,7 @@ Algorithm_modules/
 
 ## 2. 当前正式处理流程
 
-原始PCD沿用现有ROI、体素、去地面、聚类和离群点预处理；PointNet++每组固定49152点，直接覆盖全部入口点，不做KNN标签恢复。
+原始PCD沿用现有ROI、体素、去地面、聚类和离群点预处理；PointNet++每组固定16384点，直接覆盖全部入口点，不做KNN标签恢复。
 
 分割完成后，先将提取后的整车点云在XY平面绕雷达原点旋转−1°，保持Z和逐点分割标签不变，再进行下面的边界、高度及角点几何计算。此定义与既有人工补偿对比数据中“WORLD绕(13939, 7715) mm旋转−1°”等价。旋转不送回模型重新分类、不覆盖原PCD，也不在输出角点上再次叠加。参数为`truck_rotation_z_deg`，设为0可关闭；结果`truck_rotation`记录轴、角度、中心与`after_pointnet_before_geometry`位置。
 
@@ -98,7 +99,7 @@ runtime\python.exe -m algorithm_modules.point_cloud_segment_module.point_cloud_p
 "algorithm_modules\point_cloud_segment_module\data" ^
 --checkpoint "algorithm_modules\point_cloud_segment_module\checkpoints\best_model.pth" ^
 --device cuda ^
---num-point 49152 ^
+--num-point 16384 ^
 -o "algorithm_modules\point_cloud_segment_module\output"
 ```
 
@@ -109,7 +110,7 @@ runtime\python.exe -m algorithm_modules.point_cloud_segment_module.point_cloud_p
 "algorithm_modules\point_cloud_segment_module\data\1-1.pcd" ^
 --checkpoint "algorithm_modules\point_cloud_segment_module\checkpoints\best_model.pth" ^
 --device cuda ^
---num-point 49152 ^
+--num-point 16384 ^
 -o "algorithm_modules\point_cloud_segment_module\output"
 ```
 
@@ -279,7 +280,7 @@ JSON 主要用于当前离线测试、核对和留档。
 ## 9. 注意事项
 
 1. `best_model.pth` 必须和当前 PointNet++ 网络结构、标签定义一致。
-2. 当前每次固定49152点，原始点数增加主要增加覆盖组数。若CUDA报OOM，不输出不完整标签；应检查该固定组大小与设备显存，不会用KNN补标签。
+2. 当前每次固定16384点，原始点数增加主要增加覆盖组数。若CUDA报OOM，不输出不完整标签；应检查该固定组大小与设备显存，不会用KNN补标签。
 3. `label_2` / `label_3` 的语义定义由当前训练数据保持一致，不要随意调换。
 4. `data/` 只存测试/现场原始 PCD，不属于代码依赖，可以不随代码仓库提交。
 5. 修改现场参数时，优先只改 `PipelineConfig`，不要直接在算法函数内部改硬编码。
