@@ -95,12 +95,13 @@ class TruckRotationTests(unittest.TestCase):
     def test_service_forwards_zero_override_to_disable_the_default_correction(self):
         service = PointCloudProcessingService.__new__(PointCloudProcessingService)
         service._pipeline = None
+        from algorithm_modules.lidar_point_cloud_module import point_cloud_pipeline as current_pipeline
         service.pc_cfg = {'truck_rotation_z_deg': 0.0}
         service.device = 'cpu'
         with TemporaryDirectory() as folder:
             service.checkpoint_path = Path(folder)/'model.pth'
             service.checkpoint_path.write_bytes(b'test-only checkpoint')
-            with patch.object(p, 'PointCloudPipeline', return_value=Mock()) as factory:
+            with patch.object(current_pipeline, 'PointCloudPipeline', return_value=Mock()) as factory:
                 service._ensure_pipeline()
             self.assertEqual(factory.call_args.kwargs['config'].truck_rotation_z_deg, 0.0)
 

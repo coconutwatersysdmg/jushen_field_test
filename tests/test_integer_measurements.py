@@ -3,9 +3,10 @@ import copy
 import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import unittest
+import numpy as np
 from unittest.mock import patch
 from PySide6.QtWidgets import QApplication
-from algorithm_modules.point_cloud_segment_module import point_cloud_pipeline as p
+from algorithm_modules.lidar_point_cloud_module import point_cloud_pipeline as p
 from services.point_cloud_processing_service import PointCloudProcessingService
 from ui.board_data_panel import BoardDataPanel
 from utils.measurement_rounding import round_measurement
@@ -75,11 +76,13 @@ class IntegerMeasurementTests(unittest.TestCase):
         high['global_plane_radar_corners_xyz_mm']=copy.deepcopy(corners)
         low=p.compute_geometry_result(corners,5)
         low['global_plane_radar_corners_xyz_mm']=copy.deepcopy(corners)
-        with patch('algorithm_modules.point_cloud_segment_module.shared_deck_geometry.process_shared_decks_timed',
+        with patch('algorithm_modules.lidar_point_cloud_module.shared_deck_geometry.process_shared_decks_timed',
                    return_value=({'label_2':high,'label_3':low},[],0.)), \
-             patch('algorithm_modules.point_cloud_segment_module.deck_height_methods.estimate_deck_height',
+             patch('algorithm_modules.lidar_point_cloud_module.deck_height_methods.estimate_deck_height',
                    side_effect=lambda *args,**kw:dict(status='supported',height_mm=1000)):
-            result,_,_=p.process_segmented_points_timed([],[],p.PipelineConfig(pallet_length_mm=1200))
+            result,_,_=p.process_segmented_points_timed(
+                np.asarray(corners+corners),np.array([2]*4+[3]*4),
+                p.PipelineConfig(pallet_length_mm=1200))
         plan=result['label_2']['loading_plan']
         self.assertEqual(result['label_2']['length_mm'],4200)
         self.assertAlmostEqual(result['label_2']['geometry_plane_height_mean_mm'],1000.2)

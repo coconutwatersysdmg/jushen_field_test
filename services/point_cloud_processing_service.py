@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """雷达点云 -> 车板几何/高低板/第一作业面规划服务。
 
-该服务直接封装 ``algorithm_modules.point_cloud_segment_module``：
+该服务直接封装 ``algorithm_modules.lidar_point_cloud_module``：
 PCD -> PointNet++ 分割 -> 底板平面/四边拟合 -> 3D 角点 -> 尺寸/姿态 ->
 两块底板时 label_2 第一作业面剩余空间规划。
 
@@ -26,7 +26,7 @@ DEFAULT_RESULT_ROOT = PROJECT_ROOT / "workdir" / "point_cloud_results"
 DEFAULT_CHECKPOINT = (
     PROJECT_ROOT
     / "algorithm_modules"
-    / "point_cloud_segment_module"
+    / "lidar_point_cloud_module"
     / "checkpoints"
     / "best_model.pth"
 )
@@ -89,23 +89,26 @@ class PointCloudProcessingService:
             raise RuntimeError(f"点云 PointNet++ 权重不存在：{self.checkpoint_path}")
 
         try:
-            from algorithm_modules.point_cloud_segment_module.point_cloud_pipeline import (
+            from algorithm_modules.lidar_point_cloud_module.point_cloud_pipeline import (
                 PipelineConfig,
                 PointCloudPipeline,
             )
         except ImportError as exc:
             raise RuntimeError(
                 "无法加载点云处理模块。请确认 numpy、torch、open3d 已安装，"
-                "并且 algorithm_modules/point_cloud_segment_module 完整存在。"
+                "并且 algorithm_modules/lidar_point_cloud_module 完整存在。"
             ) from exc
 
         # 保留算法包自身默认参数，仅把系统配置中明确给出的常用参数覆盖进去。
         supported = {
+            "head_transverse_angle_limit_deg",
+            "geometry_floor_isolation_filter",
             "truck_rotation_z_deg",
             "geometry_scheme",
             "pointnet_num_point",
             "pointnet_num_votes",
             "pointnet_context_fraction",
+            "single_board_num_point",
             "support_decision_mode",
             "corner_height_radii",
             "corner_height_min_points",
@@ -198,6 +201,9 @@ class PointCloudProcessingService:
         geometry_failures = list(raw_result.get('geometry_failures') or [])
         geometry_metadata = ({'geometry_status': geometry_status, 'geometry_failures': geometry_failures}
                              if geometry_status else {})
+        for key in ('board_type_routing', 'segmentation_model', 'geometry_screening'):
+            if isinstance(raw_result.get(key), Mapping):
+                geometry_metadata[key] = dict(raw_result[key])
         classification = raw_result.get('vehicle_classification')
         if isinstance(classification, Mapping):
             geometry_metadata.update(
